@@ -327,6 +327,9 @@ func (nudgeQueueFake) ListFor(ClaimTarget, time.Time) ([]nudgequeue.Item, []nudg
 func (nudgeQueueFake) Snapshot() (nudgequeue.State, error)        { return nudgequeue.State{}, nil }
 func (nudgeQueueFake) Ack([]string, string, string, string) error { return nil }
 func (nudgeQueueFake) ReleaseClaims([]string, time.Time) error    { return nil }
+func (nudgeQueueFake) ReleaseClaimsAttempted([]string, error, time.Time) error {
+	return nil
+}
 func (nudgeQueueFake) ClaimBatch(ClaimTarget, time.Time) ([]nudgequeue.Item, error) {
 	return nil, nil
 }

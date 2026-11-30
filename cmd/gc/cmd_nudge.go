@@ -2800,7 +2800,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 				fmt.Fprintf(nudgeWarningWriter, "gc nudge: %s: %d queued item(s) %s deferred, retry at %s: %v\n", //nolint:errcheck // best-effort warning
 					target.agentKey(), len(items), strings.Join(queuedNudgeIDs(items), ","), retryAt.UTC().Format(time.RFC3339), err)
 			}
-			if recErr := releaseQueuedNudgeClaimsUntil(target.cityPath, queuedNudgeIDs(items), retryAt); recErr != nil {
+			if recErr := releaseQueuedNudgeClaimsAfterAttemptWithStore(target.cityPath, beads.NudgesStore{Store: deliveryStore}, queuedNudgeIDs(items), err, retryAt); recErr != nil {
 				return false, errors.Join(bookkeepErr, recErr)
 			}
 			return false, bookkeepErr
@@ -3893,10 +3893,12 @@ func ackQueuedNudgesWithOutcome(cityPath string, ids []string, outcome, reason, 
 // queuedNudgeReleaseAfter reports whether a delivery error leaves the nudges
 // undelivered rather than failed, so their claims are released without
 // spending one of their bounded attempts, and when a later pass may claim them
-// again. A vanished session and a seat holding a pending interaction are
-// refusals, not delivery failures: nothing was typed, and charging them would
-// dead-letter a good nudge for arriving at the wrong moment. A session that
-// went away may be back at once. A pending interaction (a prompt or question
+// again. The release still stamps the attempt on the item (see
+// releaseQueuedNudgeClaimsAfterAttempt): "not charged" means "does not
+// dead-letter", not "never reached". A vanished session and a seat holding a
+// pending interaction are refusals, not delivery failures: nothing was typed,
+// and charging them would dead-letter a good nudge for arriving at the wrong
+// moment. A session that went away may be back at once. A pending interaction (a prompt or question
 // the runtime would not type into, #2892, or the runtime's own
 // pending_interaction refusal, runtime.ErrNudgeRefusedPendingInteraction)
 // stays up until someone answers it: claiming the nudges again on the very
@@ -3929,6 +3931,22 @@ func queuedNudgeReleaseAfter(err error, now time.Time) (time.Time, bool) {
 
 func releaseQueuedNudgeClaims(cityPath string, ids []string) error {
 	return releaseQueuedNudgeClaimsUntil(cityPath, ids, time.Time{})
+}
+
+// releaseQueuedNudgeClaimsAfterAttempt gives claimed nudges back to pending
+// after a delivery pass the runtime refused before typing anything. The item
+// spends none of its bounded attempts, but the pass is stamped on it
+// (last_attempt_at, last_error) so an operator can tell an item a delivery
+// reached from one no pass has reached: a refusal is not agent progress and
+// not proof of death, and it must not leave the queue looking untouched.
+func releaseQueuedNudgeClaimsAfterAttempt(cityPath string, ids []string, cause error, deliverAfter time.Time) error {
+	return releaseQueuedNudgeClaimsAfterAttemptWithStore(cityPath, beads.NudgesStore{}, ids, cause, deliverAfter)
+}
+
+func releaseQueuedNudgeClaimsAfterAttemptWithStore(cityPath string, store beads.NudgesStore, ids []string, cause error, deliverAfter time.Time) error {
+	return retryNudgeBookkeeping(func() error {
+		return openNudgeQueue(cityPath, store).Queue.ReleaseClaimsAttempted(ids, cause, deliverAfter)
+	})
 }
 
 // releaseQueuedNudgeClaimsUntil returns claimed nudges to pending. A non-zero

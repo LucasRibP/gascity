@@ -485,6 +485,42 @@ func (q *MemoryNudgeQueue) ReleaseClaims(ids []string, notBefore time.Time) erro
 	return nil
 }
 
+// ReleaseClaimsAttempted is ReleaseClaims for a delivery pass the runtime
+// refused before typing anything: it stamps the attempt and its cause without
+// charging one of the item's bounded attempts.
+func (q *MemoryNudgeQueue) ReleaseClaimsAttempted(ids []string, cause error, notBefore time.Time) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	now := time.Now().UTC()
+	q.verbPrologueLocked(now)
+	lastError := ""
+	if cause != nil {
+		lastError = cause.Error()
+	}
+	for _, id := range ids {
+		entry := q.entries[id]
+		if entry == nil || entry.state != memoryQueueInFlight {
+			continue
+		}
+		if expired(entry.item, now) {
+			deadLetterExpired(entry)
+			continue
+		}
+		if !entry.inFlightAt(now) {
+			continue
+		}
+		entry.state = memoryQueuePending
+		entry.item.ClaimedAt = time.Time{}
+		entry.item.LeaseUntil = time.Time{}
+		entry.item.LastAttemptAt = now
+		entry.item.LastError = lastError
+		if !notBefore.IsZero() {
+			entry.item.DeliverAfter = notBefore.UTC()
+		}
+	}
+	return nil
+}
+
 // RecordFailure applies the retry policy and returns ONLY the items that
 // dead-lettered. Requeued items are not reported: the caller's dead-letter
 // handling must not fire for an item that is going to be retried.

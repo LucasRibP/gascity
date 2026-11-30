@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -887,17 +888,116 @@ func (p *Provider) ProcessAlive(name string, processNames []string) bool {
 }
 
 // Nudge sends a session/prompt to the named session. Waits for the agent to
-// become idle before sending. Returns ErrSessionNotFound when this provider
-// instance does not own the in-memory ACP connection. Returns nil if the
-// agent process exits during the send (best-effort).
+// become idle before sending.
+//
+// A session this provider owns is nudged on its connection. A session another
+// process owns is nudged through that process's control socket, which runs
+// the same delivery on the connection it holds: the dispatcher and a session's
+// owning process are often different, and the owner is the only one that can
+// write the prompt. When no control socket is listening the session is gone
+// ([runtime.ErrSessionNotFound]); when one is listening but cannot take the
+// nudge — an owner from a binary that predates the command — the error is
+// [runtime.ErrSessionNotOwned], which is permanent for that incarnation and
+// says nothing about the process being alive. Returns nil if the agent process
+// exits during the send (best-effort).
 func (p *Provider) Nudge(name string, content []runtime.ContentBlock) error {
 	p.mu.Lock()
 	sc, ok := p.conns[name]
 	p.mu.Unlock()
 	if !ok {
-		return fmt.Errorf("%w: ACP provider does not own session %q", runtime.ErrSessionNotFound, name)
+		return p.nudgeBySocket(name, content)
 	}
 	return p.nudgeConn(name, sc, content)
+}
+
+// nudgeBySocket delivers content through the process that owns name, over its
+// control socket. See Nudge for the errors it can return.
+func (p *Provider) nudgeBySocket(name string, content []runtime.ContentBlock) error {
+	payload, err := encodeNudgePayload(content)
+	if err != nil {
+		return err
+	}
+	timeout := p.cfg.nudgeBusyTimeout() + nudgeSocketSlack
+	reply, err := p.askOwnerWithin(context.Background(), name, controlNudge+payload, timeout)
+	switch {
+	case err == nil:
+	case errors.Is(err, errControlNoReply):
+		// The owner closed the connection instead of answering, which is what
+		// a binary that predates the command does. Nothing was typed.
+		return fmt.Errorf("%w: ACP session %q is owned by a process that does not accept nudge delivery over its control socket; restart the session to deliver through this provider", runtime.ErrSessionNotOwned, name)
+	case errors.Is(err, runtime.ErrSessionNotFound):
+		return fmt.Errorf("%w: ACP provider does not own session %q and no control socket is listening for it", runtime.ErrSessionNotFound, name)
+	default:
+		return err
+	}
+	switch {
+	case reply == replyOK:
+		return nil
+	case strings.HasPrefix(reply, replyNudgeBusy):
+		return fmt.Errorf("agent %q busy, %w: %s", name, runtime.ErrSessionBusy, strings.TrimPrefix(reply, replyNudgeBusy))
+	case strings.HasPrefix(reply, replyNudgeRefused):
+		return fmt.Errorf("%w: %s", runtime.ErrNudgeRefusedPendingInteraction, strings.TrimPrefix(reply, replyNudgeRefused))
+	case strings.HasPrefix(reply, replyNudgeGone):
+		return fmt.Errorf("%w: ACP agent for session %q exited: %s", runtime.ErrSessionNotFound, name, strings.TrimPrefix(reply, replyNudgeGone))
+	case strings.HasPrefix(reply, replyNudgeFailed):
+		return fmt.Errorf("ACP owner of session %q could not deliver the nudge: %s", name, strings.TrimPrefix(reply, replyNudgeFailed))
+	}
+	return fmt.Errorf("%w: ACP session %q owner answered the nudge with %q", runtime.ErrSessionNotOwned, name, reply)
+}
+
+// encodeNudgePayload renders content as the control socket's nudge payload: the
+// JSON content blocks in base64 raw standard encoding, so the line protocol
+// carries them whatever they contain.
+func encodeNudgePayload(content []runtime.ContentBlock) (string, error) {
+	raw, err := json.Marshal(content)
+	if err != nil {
+		return "", fmt.Errorf("encoding ACP nudge content: %w", err)
+	}
+	return base64.RawStdEncoding.EncodeToString(raw), nil
+}
+
+// decodeNudgePayload is encodeNudgePayload's inverse.
+func decodeNudgePayload(payload string) ([]runtime.ContentBlock, error) {
+	raw, err := base64.RawStdEncoding.DecodeString(payload)
+	if err != nil {
+		return nil, fmt.Errorf("decoding ACP nudge payload: %w", err)
+	}
+	var content []runtime.ContentBlock
+	if err := json.Unmarshal(raw, &content); err != nil {
+		return nil, fmt.Errorf("decoding ACP nudge content: %w", err)
+	}
+	return content, nil
+}
+
+// replyNudge runs one control-socket nudge on the owner's connection and
+// answers with the class of its outcome, so a caller in another process gets
+// the typed answer an in-process Nudge would have returned.
+func replyNudge(conn net.Conn, owner controlCommands, payload string) {
+	content, err := decodeNudgePayload(payload)
+	if err != nil {
+		writeNudgeReply(conn, replyNudgeFailed, err)
+		return
+	}
+	err = owner.nudge(content)
+	switch {
+	case err == nil:
+		conn.Write([]byte(replyOK + "\n")) //nolint:errcheck
+	case errors.Is(err, runtime.ErrNudgeRefusedPendingInteraction), errors.Is(err, runtime.ErrPendingInteraction):
+		writeNudgeReply(conn, replyNudgeRefused, err)
+	case errors.Is(err, runtime.ErrSessionBusy):
+		writeNudgeReply(conn, replyNudgeBusy, err)
+	case errors.Is(err, runtime.ErrSessionNotFound):
+		writeNudgeReply(conn, replyNudgeGone, err)
+	default:
+		writeNudgeReply(conn, replyNudgeFailed, err)
+	}
+}
+
+// writeNudgeReply writes one classed nudge reply line. The detail is flattened
+// to one line: the protocol reads replies by newline.
+func writeNudgeReply(conn net.Conn, class string, err error) {
+	detail := strings.NewReplacer("\n", " ", "\r", " ").Replace(err.Error())
+	fmt.Fprintf(conn, "%s%s\n", class, detail) //nolint:errcheck
 }
 
 // nudgeConn is Nudge on sc: an agent that exits before the prompt is
@@ -1347,9 +1447,11 @@ func (p *Provider) startControlSocket(name string, cmd *exec.Cmd, pgid int, done
 // A "stop" requests a cooperative shutdown and force-reaps the owned tree after
 // stopGrace. An "interrupt" is fire-and-forget: it replies at once and runs
 // owner.interrupt, the owner's session/cancel-and-settle logic, in the
-// background. "turn" and "interrupt-turn <id>" answer from the owner's turn
-// record (see turn_identity.go). An unknown command closes the connection
-// unanswered.
+// background. A "nudge" delivers a prompt on the owner's own connection and
+// answers with the class of the outcome (see the replyNudge* constants), so a
+// caller in another process gets the same typed answer an in-process Nudge
+// would. "turn" and "interrupt-turn <id>" answer from the owner's turn record
+// (see turn_identity.go). An unknown command closes the connection unanswered.
 //
 // A failed stop answers "err: <reason>" rather than "ok". The caller is a
 // remote process deciding whether the session is gone; telling it the stop
@@ -1357,9 +1459,10 @@ func (p *Provider) startControlSocket(name string, cmd *exec.Cmd, pgid int, done
 // no other way to find out.
 // A process that outlives SIGKILL answers [runtime.StopReplyNotConfirmedDead].
 func handleControlConn(conn net.Conn, cmd *exec.Cmd, pgid int, done <-chan struct{}, stopGrace time.Duration, owner controlCommands) {
-	defer conn.Close()                                     //nolint:errcheck
+	defer conn.Close() //nolint:errcheck
 	conn.SetReadDeadline(time.Now().Add(10 * time.Second)) //nolint:errcheck
 	scanner := bufio.NewScanner(conn)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxControlCommandBytes)
 	if !scanner.Scan() {
 		return
 	}
@@ -1377,6 +1480,10 @@ func handleControlConn(conn net.Conn, cmd *exec.Cmd, pgid int, done <-chan struc
 	line := scanner.Text()
 	if turnID, ok := strings.CutPrefix(line, controlInterruptTurn); ok && turnID != "" {
 		fmt.Fprintf(conn, "%s\n", owner.interruptTurn(turnID)) //nolint:errcheck
+		return
+	}
+	if payload, ok := strings.CutPrefix(line, controlNudge); ok {
+		replyNudge(conn, owner, payload)
 		return
 	}
 	switch line {

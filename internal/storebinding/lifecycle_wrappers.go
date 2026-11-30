@@ -554,6 +554,12 @@ func (q *wrappedNudgeQueue) ReleaseClaims(ids []string, notBefore time.Time) err
 	return err
 }
 
+func (q *wrappedNudgeQueue) ReleaseClaimsAttempted(ids []string, cause error, notBefore time.Time) error {
+	err := q.NudgeQueue.ReleaseClaimsAttempted(ids, cause, notBefore)
+	q.emitter.observe(ClassEventWrite, "ReleaseClaimsAttempted", err)
+	return err
+}
+
 func (q *wrappedNudgeQueue) RecordFailure(ids []string, cause error, now time.Time) ([]nudgequeue.Item, error) {
 	dead, err := q.NudgeQueue.RecordFailure(ids, cause, now)
 	q.emitter.observe(ClassEventWrite, "RecordFailure", err)

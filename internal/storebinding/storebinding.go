@@ -464,6 +464,13 @@ type NudgeQueue interface {
 	// keeps them from being claimed again before then; the zero time releases
 	// them for immediate redelivery. Delivery batches are kept.
 	ReleaseClaims(ids []string, notBefore time.Time) error
+	// ReleaseClaimsAttempted is ReleaseClaims for a delivery pass the runtime
+	// refused before typing anything: it stamps the attempt (last_attempt_at,
+	// last_error) so an operator can tell an item a pass reached from one no
+	// pass has reached, without spending one of the item's bounded attempts.
+	// A non-zero notBefore keeps the item from being claimed again before
+	// then. Delivery batches are kept.
+	ReleaseClaimsAttempted(ids []string, cause error, notBefore time.Time) error
 	RecordFailure([]string, error, time.Time) ([]nudgequeue.Item, error)
 	Rollback(nudgequeue.Item, string) error
 	WithdrawQueuedWaitNudges([]string) error

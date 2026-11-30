@@ -588,6 +588,11 @@ func (q *scriptedNudgeQueue) ReleaseClaims(_ []string, notBefore time.Time) erro
 	return q.err
 }
 
+func (q *scriptedNudgeQueue) ReleaseClaimsAttempted(_ []string, _ error, notBefore time.Time) error {
+	q.notBefore = append(q.notBefore, notBefore)
+	return q.err
+}
+
 // TestQueueBatchClaimAndOwnerReadsAreObservable pins how the verbs NQ-2a added
 // are reported. The batch claim is classified as ClaimDue is: an idle or
 // partial claim is healthy. Lookup and DueKeys answer beside a partial result

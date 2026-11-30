@@ -1220,6 +1220,55 @@ func fileReleaseQueuedNudgeClaims(cityPath string, ids []string, deliverAfter ti
 	return nil
 }
 
+// fileReleaseQueuedNudgeClaimsAttempted is fileReleaseQueuedNudgeClaims for a
+// delivery the runtime refused before typing anything: the item keeps its
+// bounded attempt count but the pass is stamped on it, so `gc nudge status`
+// can tell an item a delivery reached from one no pass has reached.
+func fileReleaseQueuedNudgeClaimsAttempted(cityPath string, ids []string, cause error, deliverAfter time.Time) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	want := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		want[id] = true
+	}
+	lastError := ""
+	if cause != nil {
+		lastError = cause.Error()
+	}
+	now := time.Now()
+	ledger := newNudgeShadowLedger(now)
+	err := updateNudgeQueueState(cityPath, "release_attempted", func(state *nudgeQueueState) error {
+		ledger.reset()
+		maintainNudgeQueue(state, ledger, now, time.Now().Add(nudgeEnqueueMaintenanceBudget), clock.Real{})
+		var released []queuedNudge
+		inFlight := state.InFlight[:0]
+		for _, item := range state.InFlight {
+			if !want[item.ID] {
+				inFlight = append(inFlight, item)
+				continue
+			}
+			item.ClaimedAt = time.Time{}
+			item.LeaseUntil = time.Time{}
+			item.LastAttemptAt = now.UTC()
+			item.LastError = lastError
+			if !deliverAfter.IsZero() {
+				item.DeliverAfter = deliverAfter.UTC()
+			}
+			released = append(released, item)
+		}
+		state.InFlight = inFlight
+		state.Pending = append(state.Pending, released...)
+		sortQueuedNudges(state)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	settleNudgeShadowDebts(cityPath, beads.NudgesStore{}, ledger.taken, nudgeEnqueueMaintenanceBudget, now)
+	return nil
+}
+
 // fileRecordQueuedNudgeFailure charges one failed delivery attempt to each of
 // the pending and in-flight ids (failedQueuedNudge) and returns the ones it
 // dead-lettered. The dead-lettered slice reports which of the given IDs actually
@@ -1487,6 +1536,12 @@ func (q *fileNudgeQueue) Ack(ids []string, outcome, reason, commitBoundary strin
 // ReleaseClaims returns in-flight ids to pending.
 func (q *fileNudgeQueue) ReleaseClaims(ids []string, notBefore time.Time) error {
 	return fileReleaseQueuedNudgeClaims(q.cityPath, ids, notBefore)
+}
+
+// ReleaseClaimsAttempted returns in-flight ids to pending after a refused
+// delivery, stamping the attempt without charging it.
+func (q *fileNudgeQueue) ReleaseClaimsAttempted(ids []string, cause error, notBefore time.Time) error {
+	return fileReleaseQueuedNudgeClaimsAttempted(q.cityPath, ids, cause, notBefore)
 }
 
 // RecordFailure charges a failed delivery attempt to ids.

@@ -643,6 +643,53 @@ func (q *beadsNudgeQueue) ReleaseClaims(ids []string, notBefore time.Time) error
 	return nil
 }
 
+// ReleaseClaimsAttempted returns in-flight ids to pending after a refused
+// delivery, stamping the attempt and its cause without charging it to the
+// item's bounded attempts, as [NudgeQueue.ReleaseClaimsAttempted] documents.
+func (q *beadsNudgeQueue) ReleaseClaimsAttempted(ids []string, cause error, notBefore time.Time) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	now := time.Now().UTC()
+	lastError := ""
+	if cause != nil {
+		lastError = cause.Error()
+	}
+	for _, id := range nudgeQueueUniqueIDs(ids) {
+		entry, found, err := q.entry(id, now)
+		if err != nil {
+			return err
+		}
+		if !found || entry.state != nudgeQueueInFlight {
+			continue
+		}
+		if nudgeQueueItemExpired(entry.item, now) {
+			if err := q.expire(id, now); err != nil {
+				return err
+			}
+			continue
+		}
+		held := entry.bead.Assignee
+		err = q.mutate(id, now, func(current nudgeQueueEntry) (beads.UpdateOpts, bool, error) {
+			if current.state != nudgeQueueInFlight || current.bead.Assignee != held {
+				return beads.UpdateOpts{}, false, nil
+			}
+			update := map[string]string{
+				nudgeMetaLastAttemptAt: formatNudgeTime(now),
+				nudgeMetaLastError:     lastError,
+			}
+			if !notBefore.IsZero() {
+				update[nudgeMetaDeliverAfter] = formatNudgeTime(notBefore)
+			}
+			return nudgeQueueUnclaim(update), true, nil
+		})
+		if err != nil {
+			return fmt.Errorf("releasing nudge claim %q after a refused attempt: %w", id, err)
+		}
+	}
+	return nil
+}
+
 // RecordFailure applies the retry policy and returns ONLY the items that
 // dead-lettered. A requeued item is not reported: the caller's dead-letter
 // handling must not fire for work that is about to be redelivered.

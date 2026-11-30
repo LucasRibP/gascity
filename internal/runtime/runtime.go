@@ -133,6 +133,16 @@ func IsProviderCapacity(err error) bool { return errors.Is(err, ErrProviderCapac
 // dispatch with errors.Is.
 var ErrSessionNotFound = errors.New("session not found")
 
+// ErrSessionNotOwned reports that a session is alive in another process that
+// will not accept input. A provider instance that does not hold a session's
+// connection delivers through the owner's control channel, so this sentinel
+// means the owner is present but cannot take the input — typically an owner
+// from an older binary that predates the channel. It is a permanent failure
+// for the session's current incarnation, and a retry from this process cannot
+// clear it. Unlike [ErrSessionNotFound] it says nothing about liveness: the
+// process may be running fine, so callers must not read it as a dead session.
+var ErrSessionNotOwned = errors.New("session not owned by this provider")
+
 // ErrAgentBlocked reports that the runtime refused to deliver input because
 // the agent is waiting on interactive input of its own: a question to the
 // user, a permission or trust dialog. Typing into the session then would

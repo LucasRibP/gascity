@@ -45,6 +45,32 @@ const (
 	replyOK              = "ok"
 )
 
+// controlNudge is the control socket's cross-process delivery command: the
+// payload is the base64 raw-std encoding of the JSON content blocks, and the
+// owner runs its own Nudge on the connection it holds.
+const controlNudge = "nudge "
+
+// The nudge reply classes. "ok" means the owner wrote the prompt. Every other
+// reply names the class of refusal, so the caller keeps the typed error the
+// in-process call would have returned.
+const (
+	replyNudgeBusy    = "nudge-busy "
+	replyNudgeRefused = "nudge-refused "
+	replyNudgeGone    = "nudge-gone "
+	replyNudgeFailed  = "nudge-failed "
+)
+
+// nudgeSocketSlack is added to the provider's nudge busy timeout to bound one
+// cross-process nudge. The owner waits for its agent to become nudgeable
+// before writing, so the caller's socket deadline must outlast that wait plus
+// the write and the reply.
+const nudgeSocketSlack = 5 * time.Second
+
+// maxControlCommandBytes bounds one control-socket command line. The turn
+// commands are short; a nudge carries its whole prompt, encoded.
+const maxControlCommandBytes = 1 << 20
+
+
 // turnSocketTimeout bounds one turn command over the control socket when
 // the caller's context sets no earlier deadline.
 const turnSocketTimeout = 2 * time.Second
@@ -389,7 +415,21 @@ func parseTurnReply(name, reply string) (runtime.TurnState, error) {
 // an owner that closes without replying, as one that predates the command
 // does, is [runtime.ErrTurnFenceUnavailable].
 func (p *Provider) askOwner(ctx context.Context, name, command string) (string, error) {
-	deadline := time.Now().Add(turnSocketTimeout)
+	reply, err := p.askOwnerWithin(ctx, name, command, turnSocketTimeout)
+	if errors.Is(err, errControlNoReply) {
+		return "", fmt.Errorf("%w: the owner of ACP session %q did not answer %q", runtime.ErrTurnFenceUnavailable, name, strings.Fields(command)[0])
+	}
+	return reply, err
+}
+
+// askOwnerWithin is askOwner with an explicit socket budget, returning the
+// exchange's untranslated result: a connection closed without a reply is
+// [errControlNoReply] and the caller decides what it means. The turn commands
+// answer promptly, so they use turnSocketTimeout; a nudge waits for the agent
+// to become nudgeable inside the owner, so it must allow at least the
+// provider's nudge busy timeout.
+func (p *Provider) askOwnerWithin(ctx context.Context, name, command string, timeout time.Duration) (string, error) {
+	deadline := time.Now().Add(timeout)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
@@ -401,7 +441,7 @@ func (p *Provider) askOwner(ctx context.Context, name, command string) (string, 
 		conn, err := p.dialSocket(sp, time.Until(deadline))
 		switch runtime.ClassifyControlSocketDial(err) {
 		case runtime.ControlSocketPresent:
-			return exchangeLine(ctx, conn, name, command, deadline)
+			return exchangeControlLine(ctx, conn, name, command, deadline)
 		case runtime.ControlSocketUnknown:
 			if unknown == nil {
 				unknown = err
@@ -414,9 +454,26 @@ func (p *Provider) askOwner(ctx context.Context, name, command string) (string, 
 	return "", fmt.Errorf("%w: no ACP control socket for %q", runtime.ErrSessionNotFound, name)
 }
 
+// errControlNoReply reports that a control-socket exchange reached a
+// connection but got no reply line: the owner closed it without answering.
+// That is what an owner that predates a command does — the unknown command
+// closes the connection unanswered — so the caller decides what it means.
+var errControlNoReply = errors.New("acp control socket closed without a reply")
+
 // exchangeLine writes command on conn and reads one reply line, by deadline
 // or until ctx ends, and closes conn.
 func exchangeLine(ctx context.Context, conn net.Conn, name, command string, deadline time.Time) (string, error) {
+	line, err := exchangeControlLine(ctx, conn, name, command, deadline)
+	if errors.Is(err, errControlNoReply) {
+		return "", fmt.Errorf("%w: the owner of ACP session %q did not answer %q", runtime.ErrTurnFenceUnavailable, name, strings.Fields(command)[0])
+	}
+	return line, err
+}
+
+// exchangeControlLine is exchangeLine's untranslated exchange: a write or read
+// failure is returned as wrapping [runtime.ErrRuntimeUnavailable], except that
+// a connection closed without a reply line is [errControlNoReply].
+func exchangeControlLine(ctx context.Context, conn net.Conn, name, command string, deadline time.Time) (string, error) {
 	defer conn.Close() //nolint:errcheck
 	_ = conn.SetDeadline(deadline)
 	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
@@ -435,7 +492,7 @@ func exchangeLine(ctx context.Context, conn net.Conn, name, command string, dead
 	case err == nil:
 		return strings.TrimSuffix(line, "\n"), nil
 	case line == "" && (errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET)):
-		return "", fmt.Errorf("%w: the owner of ACP session %q did not answer %q", runtime.ErrTurnFenceUnavailable, name, strings.Fields(command)[0])
+		return "", errControlNoReply
 	}
 	return "", fail(err)
 }
@@ -446,6 +503,7 @@ type controlCommands struct {
 	interrupt     func() error
 	turn          func() string
 	interruptTurn func(turnID string) string
+	nudge         func(content []runtime.ContentBlock) error
 }
 
 // ownedControlCommands returns name's owner-side control commands. The socket
@@ -499,6 +557,13 @@ func (p *Provider) ownedControlCommands(name string, owned *atomic.Pointer[sessi
 				return replyIdle
 			}
 			return turnErrorReply(err)
+		},
+		nudge: func(content []runtime.ContentBlock) error {
+			sc, err := conn()
+			if err != nil {
+				return err
+			}
+			return p.nudgeConn(name, sc, content)
 		},
 	}
 }
